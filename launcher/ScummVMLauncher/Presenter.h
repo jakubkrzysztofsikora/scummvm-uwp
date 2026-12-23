@@ -123,10 +123,10 @@ public:
         Draw(plain, artTexture, 0.f, (float)artHeight, (float)artWidth, 0.f);
     }
 
-    // Returns false when the caller has to use its own blit.
+    // Returns false when the caller has to use its own blit, for example for the ScummVM menu.
     bool DrawFrame(int width, int height, int x, int y, int outWidth, int outHeight)
     {
-        if (!smooth || !CanSmooth()) return false;
+        if (!smooth || !CanSmooth() || height > 480) return false;
         State saved(*this);
         Prepare(softFbo, 0, 0, width, height);
         Filter(undither, frameTexture, width, height);

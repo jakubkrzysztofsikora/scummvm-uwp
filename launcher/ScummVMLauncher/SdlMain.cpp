@@ -915,7 +915,8 @@ extern "C" int sdl_main(int argc, char* argv[])
     {
         int winW = 0, winH = 0;
         SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
-        if (!g_presenter.Init(SDL_GL_GetProcAddress, winW, winH))
+        // The window can report a smaller size at first, and the ScummVM menu needs up to 1920x1080.
+        if (!g_presenter.Init(SDL_GL_GetProcAddress, winW > 1920 ? winW : 1920, winH > 1080 ? winH : 1080))
             spdlog::error("[remake] presenter: {}", g_presenter.error);
         g_core.fbo = g_presenter.fbo;
         spdlog::info("[sdl] FBO created: id={} size={}x{}", g_core.fbo, winW, winH);
