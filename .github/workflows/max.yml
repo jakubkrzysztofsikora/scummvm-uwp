@@ -84,9 +84,9 @@ jobs:
           $version = $manifest.Package.Identity.Version
           msbuild launcher\ScummVMLauncher\ScummVMLauncher.vcxproj /t:Restore /p:Configuration=Release /p:Platform=x64 /nologo
           msbuild launcher\ScummVMLauncher\ScummVMLauncher.vcxproj /t:Publish /p:Configuration=Release /p:Platform=x64 `
-            "/p:SolutionDir=$PWD\" "/p:AppxPackageVersion=$version" /p:PackageArchitecture=x64 /m /nologo
+            "/p:SolutionDir=$PWD\\" "/p:AppxPackageVersion=$version" /p:PackageArchitecture=x64 /m /nologo
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $package = Get-ChildItem launcher -Recurse -Include *.msix, *.appx |
+          $package = Get-ChildItem AppPackages -Recurse -Include *.msix, *.appx |
             Where-Object FullName -notmatch 'Dependencies' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $package) { throw 'no package' }
           New-Item -ItemType Directory -Force dist\Dependencies\x64 | Out-Null
