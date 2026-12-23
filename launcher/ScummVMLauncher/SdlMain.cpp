@@ -982,6 +982,8 @@ extern "C" int sdl_main(int argc, char* argv[])
                 if (ev.type == SDL_CONTROLLERDEVICEREMOVED && pad) { SDL_GameControllerClose(pad); pad = nullptr; }
                 if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) choice = Continue;
                 if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_Y) choice = NewGame;
+                if (ev.type == SDL_KEYUP && ev.key.keysym.scancode == SDL_SCANCODE_RETURN) choice = Continue;
+                if (ev.type == SDL_KEYUP && ev.key.keysym.scancode == SDL_SCANCODE_Y) choice = NewGame;
             }
             int winW = 0, winH = 0;
             SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
@@ -1057,16 +1059,29 @@ extern "C" int sdl_main(int argc, char* argv[])
         { SDL_CONTROLLER_BUTTON_DPAD_RIGHT,    RETRO_DEVICE_ID_JOYPAD_RIGHT },
     };
 
-    auto PollGamepad = [&]() {
-        if (!pad) return;
+    struct KeyMap { SDL_Scancode key; unsigned retroId; };
+    static const KeyMap keyMap[] = {
+        { SDL_SCANCODE_UP,     RETRO_DEVICE_ID_JOYPAD_UP },
+        { SDL_SCANCODE_DOWN,   RETRO_DEVICE_ID_JOYPAD_DOWN },
+        { SDL_SCANCODE_LEFT,   RETRO_DEVICE_ID_JOYPAD_LEFT },
+        { SDL_SCANCODE_RIGHT,  RETRO_DEVICE_ID_JOYPAD_RIGHT },
+        { SDL_SCANCODE_RETURN, RETRO_DEVICE_ID_JOYPAD_A },
+        { SDL_SCANCODE_ESCAPE, RETRO_DEVICE_ID_JOYPAD_B },
+        { SDL_SCANCODE_Q,      RETRO_DEVICE_ID_JOYPAD_L },
+        { SDL_SCANCODE_E,      RETRO_DEVICE_ID_JOYPAD_R },
+    };
 
-        // Zero all joypad buttons
+    auto PollGamepad = [&]() {
+        const Uint8* keyboard = SDL_GetKeyboardState(nullptr);
         for (int i = 0; i < 16; i++)
             g_core.joypadState[i].store(false);
+        for (auto& m : keyMap)
+            if (keyboard[m.key]) g_core.joypadState[m.retroId].store(true);
+        if (!pad) return;
 
         // Poll digital buttons
         for (auto& m : padMap)
-            g_core.joypadState[m.retroId].store(SDL_GameControllerGetButton(pad, m.sdlBtn) != 0);
+            if (SDL_GameControllerGetButton(pad, m.sdlBtn)) g_core.joypadState[m.retroId].store(true);
 
         // Poll triggers → L2/R2
         int16_t lt = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
