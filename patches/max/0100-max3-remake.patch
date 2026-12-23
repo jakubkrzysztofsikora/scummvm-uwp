@@ -26,10 +26,10 @@ index f8437569..3e2071c8 100644
  				if (event.type == Common::EVENT_LBUTTONDOWN) {
 diff --git a/engines/director/max3-remake.cpp b/engines/director/max3-remake.cpp
 new file mode 100644
-index 00000000..7e85aa9e
+index 00000000..cd42d584
 --- /dev/null
 +++ b/engines/director/max3-remake.cpp
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,487 @@
 +/* ScummVM - Graphic Adventure Engine
 + *
 + * ScummVM is the legal property of its developers, whose names
@@ -250,6 +250,8 @@ index 00000000..7e85aa9e
 +	return g_lingo->getTheEntity(kTheSoundLevel, id, kTheNOField);
 +}
 +
++bool readCheckpoint(const char *name, Checkpoint &checkpoint);
++
 +void writeCheckpoint() {
 +	Common::MemoryWriteStreamDynamic body(DisposeAfterUse::YES);
 +	body.writeUint32BE(kMagic);
@@ -272,7 +274,8 @@ index 00000000..7e85aa9e
 +
 +	// Not every platform writes files atomically, so the last good file is kept.
 +	Common::SaveFileManager *saves = g_system->getSavefileManager();
-+	if (saves->exists(kSaveName))
++	Checkpoint previous;
++	if (readCheckpoint(kSaveName, previous))
 +		saves->copySavefile(kSaveName, kPreviousName, false);
 +	Common::OutSaveFile *file = saves->openForSaving(kSaveName, false);
 +	if (!file) {

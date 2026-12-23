@@ -106,6 +106,7 @@ public:
     // Top-down BGR rows without padding; replaces the previous art. Pass null to remove it.
     void SetArt(const void* bgr, int width, int height)
     {
+        if (!plain) return;
         State saved(*this);
         if (artTexture) DeleteTextures(1, &artTexture);
         artTexture = bgr ? NewTexture(width, height, bgr, true) : 0;
