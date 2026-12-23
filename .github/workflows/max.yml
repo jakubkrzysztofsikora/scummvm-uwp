@@ -1,0 +1,101 @@
+name: Max
+
+on:
+  push:
+    branches: [max]
+  workflow_dispatch:
+    inputs:
+      patches:
+        description: ScummVM patches to apply
+        type: choice
+        options: [all, fixes, none]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: max-${{ github.ref }}-${{ inputs.patches }}
+  cancel-in-progress: true
+
+env:
+  PATCHES: ${{ inputs.patches || 'all' }}
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: core-${{ env.PATCHES }}-${{ hashFiles('patches/max/**', '.github/workflows/max.yml') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -qy g++-mingw-w64-x86-64-win32 zip
+          commit=$(cat patches/max/COMMIT)
+          git init -q scummvm
+          git -C scummvm fetch -q --depth 1 https://github.com/scummvm/scummvm.git "$commit"
+          git -C scummvm checkout -q FETCH_HEAD
+          case "$PATCHES" in none) glob= ;; fixes) glob='patches/max/00*.patch' ;; all) glob='patches/max/*.patch' ;; esac
+          shopt -s nullglob
+          for patch in $glob; do echo "$patch"; git -C scummvm apply "$PWD/$patch"; done
+          cd scummvm/backends/platform/libretro
+          echo director > lite_engines.list
+          make -j"$(nproc)" platform=win LITE=1 TARGET_64BIT=1 BUILD_64BIT=1 TOOLSET=x86_64-w64-mingw32-
+          make platform=win LITE=1 datafiles
+          make platform=win LITE=1 coreinfo
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp scummvm_libretro.dll scummvm.zip scummvm_libretro.info "$GITHUB_WORKSPACE/out/"
+      - run: |
+          set -euo pipefail
+          cd out
+          ls -l
+          sha256sum ./*
+          grep -c fe534da5181452a6cd7eceee2129337e scummvm_libretro.dll
+          x86_64-w64-mingw32-objdump -p scummvm_libretro.dll 2>/dev/null | grep 'DLL Name' || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: core-${{ env.PATCHES }}
+          path: out
+          retention-days: 14
+
+  app:
+    needs: core
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: core-${{ env.PATCHES }}
+          path: core
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force launcher\ScummVMLauncher\cores | Out-Null
+          Copy-Item core\scummvm_libretro.dll, core\scummvm_libretro.info launcher\ScummVMLauncher\cores
+          Copy-Item core\scummvm.zip launcher\ScummVMLauncher\system -Force
+      - uses: microsoft/setup-msbuild@v2
+      - shell: pwsh
+        run: |
+          $manifest = [xml](Get-Content launcher\ScummVMLauncher\Package.appxmanifest -Raw)
+          $version = $manifest.Package.Identity.Version
+          msbuild launcher\ScummVMLauncher\ScummVMLauncher.vcxproj /t:Restore /p:Configuration=Release /p:Platform=x64 /nologo
+          msbuild launcher\ScummVMLauncher\ScummVMLauncher.vcxproj /t:Publish /p:Configuration=Release /p:Platform=x64 `
+            "/p:SolutionDir=$PWD\" "/p:AppxPackageVersion=$version" /p:PackageArchitecture=x64 /m /nologo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $package = Get-ChildItem launcher -Recurse -Include *.msix, *.appx |
+            Where-Object FullName -notmatch 'Dependencies' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $package) { throw 'no package' }
+          New-Item -ItemType Directory -Force dist\Dependencies\x64 | Out-Null
+          Copy-Item $package.FullName dist
+          Copy-Item (Join-Path $package.DirectoryName 'Dependencies\x64\*') dist\Dependencies\x64
+          Get-ChildItem dist -Recurse | Format-Table FullName, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ env.PATCHES }}
+          path: dist
+          retention-days: 14
+          compression-level: 0
