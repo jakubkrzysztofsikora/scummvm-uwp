@@ -130,6 +130,47 @@ static std::string g_libretroDir;
 // ─── Core option values (stored from SET_CORE_OPTIONS, returned via GET_VARIABLE) ──
 static std::map<std::string, std::string> g_coreOptions;
 
+// The core documents 2.0 as the cursor speed for 640x480 games.
+static const std::map<std::string, const char*> kGameOptions = {
+    {"scummvm_mapper_a", "RETROKE_LEFT_BUTTON"},
+    {"scummvm_mapper_b", "---"},
+    {"scummvm_mapper_x", "---"},
+    {"scummvm_mapper_y", "---"},
+    {"scummvm_mapper_l", "---"},
+    {"scummvm_mapper_r", "---"},
+    {"scummvm_mapper_l2", "---"},
+    {"scummvm_mapper_r2", "RETROKE_FINE_CONTROL"},
+    {"scummvm_mapper_l3", "---"},
+    {"scummvm_mapper_r3", "---"},
+    {"scummvm_mapper_select", "---"},
+    {"scummvm_mapper_start", "RETROKE_SCUMMVM_GUI"},
+    {"scummvm_gamepad_cursor_speed", "2.0"},
+    {"scummvm_analog_response", "quadratic"},
+};
+
+static bool FileExists(const std::string& path)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+    std::wstring wide(n > 0 ? n : 1, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], n);
+    return GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+static std::string LocalStateDir()
+{
+    return g_saveDir.substr(0, g_saveDir.find_last_of('\\'));
+}
+
+// The game is part of the package; a copy in LocalState is for development.
+static std::string FindGameHook()
+{
+    for (const std::string& dir : { g_libretroDir + "\\game\\max3", LocalStateDir() + "\\max3" }) {
+        std::string hook = dir + "\\max3.scummvm";
+        if (FileExists(hook)) return hook;
+    }
+    return {};
+}
+
 // ─── Core function pointers ─────────────────────────────────────────────
 static struct {
     HMODULE dll = nullptr;
@@ -339,6 +380,11 @@ static bool retro_env(unsigned cmd, void* data)
         auto var = (retro_variable*)data;
         if (!var || !var->key) return false;
         std::string key = var->key;
+        auto forced = kGameOptions.find(key);
+        if (forced != kGameOptions.end()) {
+            var->value = forced->second;
+            return true;
+        }
         // Check stored core options first
         auto it = g_coreOptions.find(key);
         if (it != g_coreOptions.end()) {
@@ -878,9 +924,12 @@ extern "C" int sdl_main(int argc, char* argv[])
     BootTrace(L"retro_init done");
     SDL_PumpEvents();
 
-    // Load game (no-game = ScummVM GUI)
-    spdlog::info("[sdl] calling retro_load_game(NULL) for no-game GUI");
-    if (!g_core.load(nullptr)) {
+    // Without the game the ScummVM menu opens.
+    const std::string hook = FindGameHook();
+    retro_game_info game{};
+    game.path = hook.c_str();
+    spdlog::info("[sdl] game hook: {}", hook.empty() ? "none, opening the ScummVM menu" : hook);
+    if (!g_core.load(hook.empty() ? nullptr : &game)) {
         spdlog::error("[sdl] retro_load_game FAILED");
     } else {
         spdlog::info("[sdl] retro_load_game OK");
@@ -968,8 +1017,18 @@ extern "C" int sdl_main(int argc, char* argv[])
         g_core.analogState[3].store(rawRY < -32767 ? -32767 : rawRY);
     };
 
+    auto SetPaused = [&](bool paused) {
+        spdlog::info("[sdl] {}", paused ? "paused" : "resumed");
+        for (int i = 0; i < 16; i++) g_core.joypadState[i].store(false);
+        for (int i = 0; i < 4; i++) g_core.analogState[i].store(0);
+        if (!g_xa2Voice.voice) return;
+        if (paused) g_xa2Voice.voice->Stop(0);
+        else g_xa2Voice.voice->Start(0);
+    };
+
     // Main loop
     bool quit = false;
+    bool paused = false;
     int runCount = 0;
     int evCount = 0;
     while (!quit)
@@ -997,11 +1056,31 @@ extern "C" int sdl_main(int argc, char* argv[])
                 }
                 break;
             case SDL_CONTROLLERDEVICEREMOVED:
+                if (pad && ev.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
+                    spdlog::info("[sdl] gamepad disconnected");
+                    SDL_GameControllerClose(pad);
+                    pad = nullptr;
+                    for (int i = 0; i < 16; i++) g_core.joypadState[i].store(false);
+                    for (int i = 0; i < 4; i++) g_core.analogState[i].store(0);
+                    for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
+                        if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+                }
+                break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST && !paused)
+                    SetPaused(paused = true);
+                else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED && paused)
+                    SetPaused(paused = false);
                 break;
             }
         }
 
         if (quit) break;
+
+        if (paused) {
+            Sleep(16);
+            continue;
+        }
 
         // Snapshot gamepad state BEFORE retro_run
         PollGamepad();
