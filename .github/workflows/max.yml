@@ -99,3 +99,49 @@ jobs:
           path: dist
           retention-days: 14
           compression-level: 0
+
+  # Without the game the app has to open the ScummVM menu.
+  smoke:
+    needs: app
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: app-${{ env.PATCHES }}
+          path: dist
+      - shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = (Get-ChildItem dist -Filter *.msix).FullName
+          $certificate = New-SelfSignedCertificate -Type Custom -Subject 'CN=MaxPort' -KeyUsage DigitalSignature `
+            -CertStoreLocation Cert:\CurrentUser\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
+          Export-Certificate $certificate -FilePath max.cer | Out-Null
+          Import-Certificate max.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
+          Import-Certificate max.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          $signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Select-Object -Last 1).FullName
+          & $signtool sign /fd SHA256 /sha1 $certificate.Thumbprint $package
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock /t REG_DWORD /f /v AllowAllTrustedApps /d 1
+          Add-AppxPackage $package -DependencyPath (Get-ChildItem dist\Dependencies\x64).FullName
+          $app = Get-AppxPackage MaxIDuchZamku
+          Start-Process "shell:AppsFolder\$($app.PackageFamilyName)!App"
+          Start-Sleep 60
+          Get-Process ScummVMLauncher -ErrorAction SilentlyContinue | Format-Table Id, Responding, WorkingSet64
+          New-Item -ItemType Directory -Force smoke | Out-Null
+          Copy-Item "$env:LOCALAPPDATA\Packages\$($app.PackageFamilyName)\LocalState\*.log" smoke -ErrorAction Continue
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object Drawing.Bitmap $screen.Width, $screen.Height
+          [Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$PWD\smoke\screen.png")
+          Get-Content smoke\scummvm-debug.log | Select-String 'remake|gl context|FAILED|error|hook|main loop|load_game' | Select-Object -First 40
+          foreach ($line in 'shader: undither \+ bicubic', 'opening the ScummVM menu', 'retro_load_game OK', 'retro_run #300') {
+            if (-not (Select-String -Path smoke\scummvm-debug.log -Pattern $line -Quiet)) { throw "log lacks: $line" }
+          }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke
+          path: smoke
+          retention-days: 14
