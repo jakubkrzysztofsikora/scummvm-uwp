@@ -1,0 +1,594 @@
+diff --git a/engines/director/events.cpp b/engines/director/events.cpp
+index f8437569..3e2071c8 100644
+--- a/engines/director/events.cpp
++++ b/engines/director/events.cpp
+@@ -31,6 +31,7 @@
+ #include "graphics/macgui/macwindowmanager.h"
+ 
+ #include "director/director.h"
++#include "director/max3-remake.h"
+ #include "director/movie.h"
+ #include "director/score.h"
+ #include "director/channel.h"
+@@ -57,8 +58,13 @@ bool DirectorEngine::processSysEvents(bool captureClick, bool skipWindowManager)
+ 	debugC(9, kDebugEvents, "@@@@   Processing events");
+ 	debugC(9, kDebugEvents, "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n");
+ 
++	max3Poll();
++
+ 	Common::Event event;
+ 	while (pollEvent(event)) {
++		if (max3HandleEvent(event))
++			continue;
++
+ 		if (Director::DT::isMouseInputIgnored()) {
+ 			if (Common::isMouseEvent(event)) {
+ 				if (event.type == Common::EVENT_LBUTTONDOWN) {
+diff --git a/engines/director/max3-remake.cpp b/engines/director/max3-remake.cpp
+new file mode 100644
+index 00000000..7e85aa9e
+--- /dev/null
++++ b/engines/director/max3-remake.cpp
+@@ -0,0 +1,484 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#include "common/config-manager.h"
++#include "common/crc.h"
++#include "common/events.h"
++#include "common/memstream.h"
++#include "common/savefile.h"
++#include "common/system.h"
++
++#include "director/director.h"
++#include "director/channel.h"
++#include "director/max3-remake.h"
++#include "director/movie.h"
++#include "director/score.h"
++#include "director/sprite.h"
++#include "director/types.h"
++#include "director/window.h"
++#include "director/lingo/lingo.h"
++#include "director/lingo/lingo-the.h"
++
++namespace Director {
++
++namespace {
++
++const char *const kSaveName = "max3remake.sav";
++const char *const kPreviousName = "max3remake.old";
++const uint32 kMagic = MKTAG('M', 'A', 'X', '3');
++const byte kVersion = 1;
++
++typedef Common::HashMap<Common::String, Common::Array<byte>, Common::IgnoreCase_Hash, Common::IgnoreCase_EqualTo> PackedVariables;
++
++// The state on entering the current room. A sock found later only updates its own variables,
++// so continuing never starts in the middle of an animation.
++struct Checkpoint {
++	Common::String movie;
++	Common::String frameLabel;
++	int32 frame = -1;
++	PackedVariables variables;
++};
++
++Checkpoint &current() {
++	static Checkpoint *checkpoint = new Checkpoint;
++	return *checkpoint;
++}
++
++bool s_started = false;
++int s_socks = 0;
++int s_hotspot = 0;
++Common::Point s_hotspotPos;
++
++bool isEnabled(const char *key) {
++	return !strcmp(g_director->getGameId(), "max3") && (!ConfMan.hasKey(key) || ConfMan.getBool(key));
++}
++
++void writeText(Common::WriteStream &out, const Common::String &text) {
++	out.writeUint32LE(text.size());
++	out.write(text.c_str(), text.size());
++}
++
++bool readText(Common::ReadStream &in, Common::String &text) {
++	uint32 size = in.readUint32LE();
++	if (in.err() || in.eos() || size > 65536)
++		return false;
++	Common::Array<char> buffer(size + 1);
++	if (in.read(buffer.data(), size) != size)
++		return false;
++	text = Common::String(buffer.data(), size);
++	return true;
++}
++
++bool pack(Common::WriteStream &out, const Datum &value) {
++	switch (value.type) {
++	case VOID:
++		out.writeByte('v');
++		return true;
++	case INT:
++		out.writeByte('i');
++		out.writeSint32LE(value.u.i);
++		return true;
++	case FLOAT:
++		out.writeByte('f');
++		out.writeDoubleLE(value.u.f);
++		return true;
++	case STRING:
++	case SYMBOL:
++		out.writeByte(value.type == STRING ? 's' : 'y');
++		writeText(out, *value.u.s);
++		return true;
++	case CASTREF:
++		out.writeByte('c');
++		out.writeSint32LE(value.u.cast->member);
++		out.writeSint32LE(value.u.cast->castLib);
++		return true;
++	case ARRAY:
++	case POINT:
++	case RECT:
++		out.writeByte(value.type == ARRAY ? 'a' : value.type == POINT ? 'p' : 'r');
++		out.writeByte(value.u.farr->_sorted);
++		out.writeUint32LE(value.u.farr->arr.size());
++		for (const Datum &item : value.u.farr->arr)
++			if (!pack(out, item))
++				return false;
++		return true;
++	case PARRAY:
++		out.writeByte('l');
++		out.writeByte(value.u.parr->_sorted);
++		out.writeUint32LE(value.u.parr->arr.size());
++		for (const PCell &cell : value.u.parr->arr)
++			if (!pack(out, cell.p) || !pack(out, cell.v))
++				return false;
++		return true;
++	default:
++		return false;
++	}
++}
++
++bool unpack(Common::ReadStream &in, Datum &value, int depth = 0) {
++	const byte tag = in.readByte();
++	if (in.err() || in.eos() || depth > 16)
++		return false;
++	value = Datum();
++	switch (tag) {
++	case 'v':
++		return true;
++	case 'i':
++		value = Datum((int)in.readSint32LE());
++		return !in.err() && !in.eos();
++	case 'f':
++		value = Datum(in.readDoubleLE());
++		return !in.err() && !in.eos();
++	case 's':
++	case 'y': {
++		Common::String text;
++		if (!readText(in, text))
++			return false;
++		value = Datum(text);
++		if (tag == 'y')
++			value.type = SYMBOL;
++		return true;
++	}
++	case 'c': {
++		int member = in.readSint32LE();
++		int castLib = in.readSint32LE();
++		value = Datum(CastMemberID(member, castLib));
++		value.type = CASTREF;
++		return !in.err() && !in.eos();
++	}
++	case 'a':
++	case 'p':
++	case 'r': {
++		const bool sorted = in.readByte() != 0;
++		const uint32 count = in.readUint32LE();
++		if (in.err() || in.eos() || count > 65536)
++			return false;
++		value.type = tag == 'a' ? ARRAY : tag == 'p' ? POINT : RECT;
++		value.u.farr = new FArray;
++		value.u.farr->_sorted = sorted;
++		for (uint32 i = 0; i < count; i++) {
++			Datum item;
++			if (!unpack(in, item, depth + 1))
++				return false;
++			value.u.farr->arr.push_back(item);
++		}
++		return true;
++	}
++	case 'l': {
++		const bool sorted = in.readByte() != 0;
++		const uint32 count = in.readUint32LE();
++		if (in.err() || in.eos() || count > 65536)
++			return false;
++		value.type = PARRAY;
++		value.u.parr = new PArray;
++		value.u.parr->_sorted = sorted;
++		for (uint32 i = 0; i < count; i++) {
++			PCell cell;
++			if (!unpack(in, cell.p, depth + 1) || !unpack(in, cell.v, depth + 1))
++				return false;
++			value.u.parr->arr.push_back(cell);
++		}
++		return true;
++	}
++	default:
++		return false;
++	}
++}
++
++bool packVariable(const Common::String &name, const Datum &value, PackedVariables &variables) {
++	Common::MemoryWriteStreamDynamic out(DisposeAfterUse::YES);
++	if (!pack(out, value)) {
++		warning("max3: not saved: %s (%s)", name.c_str(), value.type2str());
++		return false;
++	}
++	variables[name] = Common::Array<byte>(out.getData(), out.size());
++	return true;
++}
++
++Datum soundLevel() {
++	Datum id;
++	return g_lingo->getTheEntity(kTheSoundLevel, id, kTheNOField);
++}
++
++void writeCheckpoint() {
++	Common::MemoryWriteStreamDynamic body(DisposeAfterUse::YES);
++	body.writeUint32BE(kMagic);
++	body.writeByte(kVersion);
++	writeText(body, current().movie);
++	writeText(body, current().frameLabel);
++	body.writeSint32LE(current().frame);
++	Common::Array<Common::String> names;
++	for (const auto &variable : current().variables)
++		names.push_back(variable._key);
++	Common::sort(names.begin(), names.end());
++	body.writeUint32LE(names.size());
++	for (const Common::String &name : names) {
++		const Common::Array<byte> &data = current().variables[name];
++		writeText(body, name);
++		body.writeUint32LE(data.size());
++		body.write(data.data(), data.size());
++	}
++	const uint32 crc = Common::CRC32().crcFast(body.getData(), body.size());
++
++	// Not every platform writes files atomically, so the last good file is kept.
++	Common::SaveFileManager *saves = g_system->getSavefileManager();
++	if (saves->exists(kSaveName))
++		saves->copySavefile(kSaveName, kPreviousName, false);
++	Common::OutSaveFile *file = saves->openForSaving(kSaveName, false);
++	if (!file) {
++		warning("max3: cannot write %s", kSaveName);
++		return;
++	}
++	file->write(body.getData(), body.size());
++	file->writeUint32LE(crc);
++	file->finalize();
++	if (file->err())
++		warning("max3: writing %s failed", kSaveName);
++	delete file;
++}
++
++bool readCheckpoint(const char *name, Checkpoint &checkpoint) {
++	Common::InSaveFile *file = g_system->getSavefileManager()->openForLoading(name);
++	if (!file)
++		return false;
++	Common::Array<byte> data(MIN<int64>(file->size(), 1 << 20));
++	const uint32 size = file->read(data.data(), data.size());
++	delete file;
++	if (size != data.size() || size < 9 || Common::CRC32().crcFast(data.data(), size - 4) != READ_LE_UINT32(&data[size - 4])) {
++		warning("max3: %s is damaged", name);
++		return false;
++	}
++	Common::MemoryReadStream in(data.data(), size - 4);
++	if (in.readUint32BE() != kMagic || in.readByte() != kVersion) {
++		warning("max3: %s has another format", name);
++		return false;
++	}
++	if (!readText(in, checkpoint.movie) || !readText(in, checkpoint.frameLabel))
++		return false;
++	checkpoint.frame = in.readSint32LE();
++	const uint32 count = in.readUint32LE();
++	for (uint32 i = 0; i < count; i++) {
++		Common::String variable;
++		if (!readText(in, variable))
++			return false;
++		const uint32 length = in.readUint32LE();
++		if (in.err() || in.eos() || length > in.size() - in.pos())
++			return false;
++		Common::Array<byte> bytes(length);
++		in.read(bytes.data(), length);
++		checkpoint.variables[variable] = bytes;
++	}
++	return !checkpoint.movie.empty();
++}
++
++// Fills in the variables only when all of them can be read.
++bool applyVariables(const PackedVariables &variables) {
++	DatumHash values;
++	for (const auto &variable : variables) {
++		Common::MemoryReadStream in(variable._value.data(), variable._value.size());
++		Datum value;
++		if (!unpack(in, value))
++			return false;
++		values[variable._key] = value;
++	}
++	for (const auto &value : values) {
++		if (value._key == "the soundLevel") {
++			Datum id, level = value._value;
++			g_lingo->setTheEntity(kTheSoundLevel, id, kTheNOField, level);
++		} else if (value._key == "the searchPath") {
++			g_lingo->_searchPath = value._value;
++		} else {
++			g_lingo->_globalvars[value._key] = value._value;
++		}
++	}
++	return true;
++}
++
++int socks() {
++	return g_lingo->_globalvars.contains("gSockenZahl") ? g_lingo->_globalvars["gSockenZahl"].asInt() : 0;
++}
++
++bool isRoom(const Common::String &movie) {
++	return movie.hasPrefixIgnoreCase("max") || movie.hasPrefixIgnoreCase("overview");
++}
++
++// A point where a click reaches the channel, as close to its middle as possible.
++bool findClickPoint(Score *score, uint channel, const Common::Rect &stage, Common::Point &result) {
++	Common::Rect box = score->_channels[channel]->getBbox();
++	box.clip(stage);
++	if (box.isEmpty())
++		return false;
++	const Common::Point middle((box.left + box.right) / 2, (box.top + box.bottom) / 2);
++	const int stepX = MAX(1, box.width() / 16), stepY = MAX(1, box.height() / 16);
++	uint best = 0xffffffff;
++	for (int ring = 0; ring <= 8 && best == 0xffffffff; ring++) {
++		for (int y = -ring; y <= ring; y++) {
++			for (int x = -ring; x <= ring; x++) {
++				if (MAX(ABS(x), ABS(y)) != ring)
++					continue;
++				const Common::Point point(middle.x + x * stepX, middle.y + y * stepY);
++				if (!box.contains(point) || score->getMouseSpriteIDFromPos(point) != channel)
++					continue;
++				const uint distance = point.sqrDist(middle);
++				if (distance < best) {
++					best = distance;
++					result = point;
++				}
++			}
++		}
++	}
++	return best != 0xffffffff;
++}
++
++struct Hotspot {
++	int channel;
++	Common::Point pos;
++	int order;
++};
++
++void jumpToHotspot(int direction) {
++	Movie *movie = g_director->getCurrentMovie();
++	if (!movie || !movie->getScore())
++		return;
++	Score *score = movie->getScore();
++	Window *window = movie->getWindow();
++	const Common::Point mouse = window->getMousePos();
++	const Common::Point origin = g_system->getEventManager()->getMousePos() - mouse;
++	const Common::Rect stage(movie->_movieRect.width(), movie->_movieRect.height());
++
++	Common::Array<Hotspot> hotspots;
++	for (uint i = 1; i < score->_channels.size(); i++) {
++		Channel *channel = score->_channels[i];
++		if (!channel->_visible || !channel->_sprite->respondsToMouse())
++			continue;
++		Common::Rect box = channel->getBbox();
++		box.clip(stage);
++		if (box.width() * box.height() > stage.width() * stage.height() * 3 / 5)
++			continue;
++		Hotspot hotspot;
++		hotspot.channel = i;
++		if (!findClickPoint(score, i, stage, hotspot.pos))
++			continue;
++		// The tool bar at the bottom comes after everything in the room. The click point moves
++		// with animations, so the order uses the middle of the sprite.
++		hotspot.order = (box.left + box.right) / 2 + (box.top >= 415 ? stage.width() : 0);
++		uint at = 0;
++		while (at < hotspots.size() && hotspots[at].order <= hotspot.order)
++			at++;
++		hotspots.insert_at(at, hotspot);
++	}
++	if (hotspots.empty())
++		return;
++
++	const int count = hotspots.size();
++	int next = -1;
++	if (mouse == s_hotspotPos) {
++		for (int i = 0; i < count; i++)
++			if (hotspots[i].channel == s_hotspot)
++				next = (i + direction + count) % count;
++	}
++	if (next < 0) {
++		const int order = mouse.x + (mouse.y >= 415 ? stage.width() : 0);
++		next = direction > 0 ? 0 : count - 1;
++		for (int i = direction > 0 ? 0 : count - 1; i >= 0 && i < count; i += direction) {
++			if ((hotspots[i].order - order) * direction > 0) {
++				next = i;
++				break;
++			}
++		}
++	}
++
++	s_hotspot = hotspots[next].channel;
++	s_hotspotPos = hotspots[next].pos;
++	Common::Event event;
++	event.type = Common::EVENT_MOUSEMOVE;
++	event.mouse = s_hotspotPos + origin;
++	g_system->warpMouse(event.mouse.x, event.mouse.y);
++	g_system->getEventManager()->pushEvent(event);
++}
++
++} // End of anonymous namespace
++
++void max3BeforeMovie(Window *window) {
++	if (!isEnabled("max3_autosave") || window != g_director->getStage())
++		return;
++
++	const char separator = g_director->_dirSeparator;
++	Common::String movie = Common::lastPathComponent(window->_nextMovie.movie, separator);
++
++	if (!s_started && movie.hasPrefixIgnoreCase("intro")) {
++		s_started = true;
++		for (const char *name : { kSaveName, kPreviousName }) {
++			Checkpoint checkpoint;
++			if (!readCheckpoint(name, checkpoint) || !isRoom(checkpoint.movie) || !applyVariables(checkpoint.variables))
++				continue;
++			debug(0, "max3: continuing in %s from %s", checkpoint.movie.c_str(), name);
++			window->_nextMovie.movie = window->_nextMovie.movie.substr(0, window->_nextMovie.movie.size() - movie.size()) + checkpoint.movie;
++			window->_nextMovie.frameS = checkpoint.frameLabel;
++			window->_nextMovie.frameI = checkpoint.frame;
++			movie = checkpoint.movie;
++			break;
++		}
++	}
++
++	if (movie.hasPrefixIgnoreCase("abspann") && current().movie.hasPrefixIgnoreCase("max16")) {
++		current() = Checkpoint();
++		for (const char *name : { kSaveName, kPreviousName })
++			g_system->getSavefileManager()->removeSavefile(name);
++	}
++
++	if (!isRoom(movie))
++		return;
++	s_started = true;
++	Checkpoint &checkpoint = current();
++	checkpoint.movie = movie;
++	checkpoint.frameLabel = window->_nextMovie.frameS;
++	checkpoint.frame = window->_nextMovie.frameI;
++	checkpoint.variables.clear();
++	for (const auto &variable : g_lingo->_globalvars)
++		packVariable(variable._key, variable._value, checkpoint.variables);
++	packVariable("the soundLevel", soundLevel(), checkpoint.variables);
++	packVariable("the searchPath", g_lingo->_searchPath, checkpoint.variables);
++	s_socks = socks();
++	writeCheckpoint();
++}
++
++void max3Poll() {
++	if (current().movie.empty() || socks() == s_socks)
++		return;
++	s_socks = socks();
++	for (const char *name : { "gSockenZahl", "gSockenFund" })
++		if (g_lingo->_globalvars.contains(name))
++			packVariable(name, g_lingo->_globalvars[name], current().variables);
++	writeCheckpoint();
++}
++
++bool max3HandleEvent(const Common::Event &event) {
++	if (event.type != Common::EVENT_KEYDOWN && event.type != Common::EVENT_KEYUP)
++		return false;
++	if ((event.kbd.keycode != Common::KEYCODE_F11 && event.kbd.keycode != Common::KEYCODE_F12) || !isEnabled("max3_hotspots"))
++		return false;
++	if (event.type == Common::EVENT_KEYDOWN)
++		jumpToHotspot(event.kbd.keycode == Common::KEYCODE_F12 ? 1 : -1);
++	return true;
++}
++
++} // End of namespace Director
+diff --git a/engines/director/max3-remake.h b/engines/director/max3-remake.h
+new file mode 100644
+index 00000000..0d0064bd
+--- /dev/null
++++ b/engines/director/max3-remake.h
+@@ -0,0 +1,40 @@
++/* ScummVM - Graphic Adventure Engine
++ *
++ * ScummVM is the legal property of its developers, whose names
++ * are too numerous to list here. Please refer to the COPYRIGHT
++ * file distributed with this source distribution.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation, either version 3 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ *
++ */
++
++#ifndef DIRECTOR_MAX3_REMAKE_H
++#define DIRECTOR_MAX3_REMAKE_H
++
++namespace Common {
++struct Event;
++}
++
++namespace Director {
++
++class Window;
++
++// Autosave and pad comfort for "Max i duch zamku". All of these do nothing in other games.
++void max3BeforeMovie(Window *window);
++void max3Poll();
++bool max3HandleEvent(const Common::Event &event);
++
++} // End of namespace Director
++
++#endif
+diff --git a/engines/director/module.mk b/engines/director/module.mk
+index 28550729..bf1ed12a 100644
+--- a/engines/director/module.mk
++++ b/engines/director/module.mk
+@@ -14,6 +14,7 @@ MODULE_OBJS = \
+ 	game-quirks.o \
+ 	graphics.o \
+ 	images.o \
++	max3-remake.o \
+ 	metaengine.o \
+ 	movie.o \
+ 	picture.o \
+diff --git a/engines/director/window.cpp b/engines/director/window.cpp
+index 4b3ac673..8fa86535 100644
+--- a/engines/director/window.cpp
++++ b/engines/director/window.cpp
+@@ -32,6 +32,7 @@
+ #include "director/debugger.h"
+ #include "director/lingo/lingo.h"
+ #include "director/lingo/lingo-profiler.h"
++#include "director/max3-remake.h"
+ #include "director/movie.h"
+ #include "director/window.h"
+ #include "director/score.h"
+@@ -600,6 +601,7 @@ void Window::loadNewSharedCast(Cast *previousSharedCast) {
+ }
+ 
+ bool Window::loadNextMovie() {
++	max3BeforeMovie(this);
+ 	_soundManager->changingMovie();
+ 	_newMovieStarted = true;
+ 	_newMovieFirstDraw = true;

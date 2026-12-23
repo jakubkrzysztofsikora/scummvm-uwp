@@ -13,13 +13,19 @@
 #include <cstdint>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 
 #include "SDL2/SDL.h"
 
 #include "libretro.h"
 #include "LogHelper.h"
+#include "Presenter.h"
+
+static Presenter g_presenter;
 
 // ─── XAudio2 ring buffer ────────────────────────────────────────────────
 static const int XA2_RING_FRAMES = 8192;
@@ -133,7 +139,7 @@ static std::map<std::string, std::string> g_coreOptions;
 // The core documents 2.0 as the cursor speed for 640x480 games.
 static const std::map<std::string, const char*> kGameOptions = {
     {"scummvm_mapper_a", "RETROKE_LEFT_BUTTON"},
-    {"scummvm_mapper_b", "---"},
+    {"scummvm_mapper_b", "RETROK_ESCAPE"},
     {"scummvm_mapper_x", "---"},
     {"scummvm_mapper_y", "---"},
     {"scummvm_mapper_l", "---"},
@@ -148,12 +154,17 @@ static const std::map<std::string, const char*> kGameOptions = {
     {"scummvm_analog_response", "quadratic"},
 };
 
+static std::wstring Wide(const std::string& text)
+{
+    int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0);
+    std::wstring wide(n, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, text.c_str(), (int)text.size(), &wide[0], n);
+    return wide;
+}
+
 static bool FileExists(const std::string& path)
 {
-    int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    std::wstring wide(n > 0 ? n : 1, L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wide[0], n);
-    return GetFileAttributesW(wide.c_str()) != INVALID_FILE_ATTRIBUTES;
+    return GetFileAttributesW(Wide(path).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
 static std::string LocalStateDir()
@@ -169,6 +180,68 @@ static std::string FindGameHook()
         if (FileExists(hook)) return hook;
     }
     return {};
+}
+
+// ─── Remake layer switches: LocalState\remake.ini, everything is on by default ──
+static struct { bool smooth = true, frame = true, hotspots = true, autosave = true; } g_remake;
+
+static void ReadRemakeSettings()
+{
+    std::ifstream file(Wide(LocalStateDir() + "\\remake.ini"));
+    for (std::string line; std::getline(file, line);) {
+        auto equals = line.find('=');
+        if (equals == std::string::npos) continue;
+        std::string key = line.substr(0, equals);
+        key.erase(key.find_last_not_of(" \t") + 1);
+        bool on = std::atoi(line.c_str() + equals + 1) != 0;
+        if (key == "smooth") g_remake.smooth = on;
+        else if (key == "frame") g_remake.frame = on;
+        else if (key == "hotspots") g_remake.hotspots = on;
+        else if (key == "autosave") g_remake.autosave = on;
+    }
+    spdlog::info("[remake] smooth={} frame={} hotspots={} autosave={}",
+        g_remake.smooth, g_remake.frame, g_remake.hotspots, g_remake.autosave);
+}
+
+// The core reads its two switches from scummvm.ini.
+static void WriteCoreSettings()
+{
+    const std::wstring path = Wide(g_systemDir + "\\scummvm.ini");
+    std::ostringstream out;
+    bool written = false;
+    {
+        std::ifstream in(path);
+        for (std::string line; std::getline(in, line);) {
+            if (line.rfind("max3_", 0) == 0 || line.rfind("enable_unsupported_game_warning", 0) == 0) continue;
+            out << line << '\n';
+            if (!written && line.rfind("[scummvm]", 0) == 0) {
+                out << "enable_unsupported_game_warning=false\n"
+                    << "max3_autosave=" << (g_remake.autosave ? "true" : "false") << '\n'
+                    << "max3_hotspots=" << (g_remake.hotspots ? "true" : "false") << '\n';
+                written = true;
+            }
+        }
+    }
+    if (!written) { spdlog::error("[remake] no [scummvm] section in scummvm.ini"); return; }
+    std::ofstream(path, std::ios::trunc) << out.str();
+}
+
+static bool ShowArt(const char* name)
+{
+    SDL_Surface* file = SDL_LoadBMP((g_libretroDir + "\\Assets\\" + name).c_str());
+    SDL_Surface* image = file ? SDL_ConvertSurfaceFormat(file, SDL_PIXELFORMAT_BGR24, 0) : nullptr;
+    if (image) {
+        std::vector<unsigned char> rows((size_t)image->w * image->h * 3);
+        for (int y = 0; y < image->h; y++)
+            memcpy(&rows[(size_t)y * image->w * 3], (char*)image->pixels + (size_t)y * image->pitch, (size_t)image->w * 3);
+        g_presenter.SetArt(rows.data(), image->w, image->h);
+    } else {
+        g_presenter.SetArt(nullptr, 0, 0);
+        spdlog::warn("[remake] {}: {}", name, SDL_GetError());
+    }
+    SDL_FreeSurface(image);
+    SDL_FreeSurface(file);
+    return g_presenter.HasArt();
 }
 
 // ─── Core function pointers ─────────────────────────────────────────────
@@ -202,7 +275,6 @@ static struct {
 
     // GL FBO for HW rendering — core renders into this, we blit to screen
     unsigned int fbo = 0;
-    unsigned int colorRbo = 0;
     int coreWidth = 0;
     int coreHeight = 0;
 
@@ -380,6 +452,10 @@ static bool retro_env(unsigned cmd, void* data)
         auto var = (retro_variable*)data;
         if (!var || !var->key) return false;
         std::string key = var->key;
+        if (g_remake.hotspots && (key == "scummvm_mapper_l" || key == "scummvm_mapper_r")) {
+            var->value = key.back() == 'l' ? "RETROK_F11" : "RETROK_F12";
+            return true;
+        }
         auto forced = kGameOptions.find(key);
         if (forced != kGameOptions.end()) {
             var->value = forced->second;
@@ -581,10 +657,13 @@ static void retro_video_cb(const void* data, unsigned w, unsigned h, size_t pitc
                         g_core.fbo, winW, winH, w, h, dstW, dstH, dstX, dstY, aspect);
                 }
 
-                g_core.glViewport(0, 0, winW, winH);
-                g_core.glBindFramebuffer(0x8CA8, g_core.fbo);  // GL_READ_FRAMEBUFFER
-                g_core.glBindFramebuffer(0x8CA9, 0);            // GL_DRAW_FRAMEBUFFER = screen
-                g_core.glBlitFramebuffer(0, 0, (int)w, (int)h, dstX, dstY, dstX + dstW, dstY + dstH, 0x00004000, blitFilter);
+                if (g_presenter.HasArt()) g_presenter.DrawArt(winW, winH);
+                if (!g_presenter.DrawFrame((int)w, (int)h, dstX, dstY, dstW, dstH)) {
+                    g_core.glViewport(0, 0, winW, winH);
+                    g_core.glBindFramebuffer(0x8CA8, g_core.fbo);  // GL_READ_FRAMEBUFFER
+                    g_core.glBindFramebuffer(0x8CA9, 0);            // GL_DRAW_FRAMEBUFFER = screen
+                    g_core.glBlitFramebuffer(0, 0, (int)w, (int)h, dstX, dstY, dstX + dstW, dstY + dstH, 0x00004000, blitFilter);
+                }
                 g_core.glBindFramebuffer(0x8CA9, 0);
             }
         }
@@ -834,40 +913,12 @@ extern "C" int sdl_main(int argc, char* argv[])
 
     // Create FBO for HW render — core renders into this, we blit to screen at window size
     {
-        typedef void (*FN_glGenFramebuffers)(int, unsigned int*);
-        typedef void (*FN_glGenRenderbuffers)(int, unsigned int*);
-        typedef void (*FN_glBindFramebuffer)(unsigned int, unsigned int);
-        typedef void (*FN_glBindRenderbuffer)(unsigned int, unsigned int);
-        typedef void (*FN_glRenderbufferStorage)(unsigned int, unsigned int, int, int);
-        typedef void (*FN_glFramebufferRenderbuffer)(unsigned int, unsigned int, unsigned int, unsigned int);
-
-        auto _glGenFramebuffers = (FN_glGenFramebuffers)SDL_GL_GetProcAddress("glGenFramebuffers");
-        auto _glGenRenderbuffers = (FN_glGenRenderbuffers)SDL_GL_GetProcAddress("glGenRenderbuffers");
-        auto _glBindFramebuffer = (FN_glBindFramebuffer)SDL_GL_GetProcAddress("glBindFramebuffer");
-        auto _glBindRenderbuffer = (FN_glBindRenderbuffer)SDL_GL_GetProcAddress("glBindRenderbuffer");
-        auto _glRenderbufferStorage = (FN_glRenderbufferStorage)SDL_GL_GetProcAddress("glRenderbufferStorage");
-        auto _glFramebufferRenderbuffer = (FN_glFramebufferRenderbuffer)SDL_GL_GetProcAddress("glFramebufferRenderbuffer");
-
-        if (_glGenFramebuffers && _glGenRenderbuffers && _glBindFramebuffer &&
-            _glBindRenderbuffer && _glRenderbufferStorage && _glFramebufferRenderbuffer)
-        {
-            // Get window size for renderbuffer
-            int winW = 0, winH = 0;
-            SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
-            spdlog::info("[sdl] window drawable size: {}x{}", winW, winH);
-
-            _glGenFramebuffers(1, &g_core.fbo);
-            _glGenRenderbuffers(1, &g_core.colorRbo);
-            _glBindFramebuffer(0x8D40, g_core.fbo); // GL_FRAMEBUFFER = 0x8D40
-            _glBindRenderbuffer(0x8D41, g_core.colorRbo); // GL_RENDERBUFFER = 0x8D41
-            _glRenderbufferStorage(0x8D41, 0x8058, winW, winH); // GL_RGBA8 = 0x8058
-            _glFramebufferRenderbuffer(0x8D40, 0x8CE0, 0x8D41, g_core.colorRbo); // GL_COLOR_ATTACHMENT0 = 0x8CE0
-            _glBindFramebuffer(0x8D40, 0);
-
-            spdlog::info("[sdl] FBO created: id={} rbo={} size={}x{}", g_core.fbo, g_core.colorRbo, winW, winH);
-        } else {
-            spdlog::warn("[sdl] FBO creation failed — GL procs missing");
-        }
+        int winW = 0, winH = 0;
+        SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
+        if (!g_presenter.Init(SDL_GL_GetProcAddress, winW, winH))
+            spdlog::error("[remake] presenter: {}", g_presenter.error);
+        g_core.fbo = g_presenter.fbo;
+        spdlog::info("[sdl] FBO created: id={} size={}x{}", g_core.fbo, winW, winH);
     }
 
     // XAudio2 — XAudio2Create already initializes; no separate Initialize() call.
@@ -909,6 +960,42 @@ extern "C" int sdl_main(int argc, char* argv[])
         return 1;
     }
 
+    SDL_GameController* pad = nullptr;
+    for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
+        if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+    if (pad) spdlog::info("[sdl] gamepad: {}", SDL_GameControllerName(pad));
+
+    ReadRemakeSettings();
+    WriteCoreSettings();
+    g_presenter.smooth = g_remake.smooth;
+    spdlog::info("[remake] shader: {}", !g_remake.smooth ? "off" : g_presenter.CanSmooth() ? "undither + bicubic" : "failed, plain blit");
+
+    const std::string save = g_saveDir + "\\max3remake.sav";
+    if (g_remake.autosave && FileExists(save) && ShowArt("start-1080.bmp")) {
+        enum { Waiting, Continue, NewGame } choice = Waiting;
+        while (choice == Waiting) {
+            SDL_Event ev;
+            while (SDL_PollEvent(&ev)) {
+                if (ev.type == SDL_QUIT) { SDL_Quit(); return 0; }
+                if (ev.type == SDL_CONTROLLERDEVICEADDED && !pad) pad = SDL_GameControllerOpen(ev.cdevice.which);
+                if (ev.type == SDL_CONTROLLERDEVICEREMOVED && pad) { SDL_GameControllerClose(pad); pad = nullptr; }
+                if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) choice = Continue;
+                if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_Y) choice = NewGame;
+            }
+            int winW = 0, winH = 0;
+            SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
+            g_presenter.DrawArt(winW, winH);
+            SDL_GL_SwapWindow(g_core.window);
+        }
+        spdlog::info("[remake] {}", choice == Continue ? "continue" : "new game");
+        if (choice == NewGame) {
+            MoveFileExW(Wide(save).c_str(), Wide(save + ".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
+            DeleteFileW(Wide(g_saveDir + "\\max3remake.old").c_str());
+        }
+    }
+    if (g_remake.frame) ShowArt("frame-1080.bmp");
+    else g_presenter.SetArt(nullptr, 0, 0);
+
     // Init core
     g_core.set_environment(retro_env);
     g_core.set_video_refresh(retro_video_cb);
@@ -943,18 +1030,6 @@ extern "C" int sdl_main(int argc, char* argv[])
     g_audioThreadRunning = true;
     std::thread audioThread(AudioPullThread);
     audioThread.detach();
-
-    // Gamepad
-    SDL_GameController* pad = nullptr;
-    for (int i = 0; i < SDL_NumJoysticks(); i++) {
-        if (SDL_IsGameController(i)) {
-            pad = SDL_GameControllerOpen(i);
-            if (pad) {
-                spdlog::info("[sdl] gamepad: {}", SDL_GameControllerName(pad));
-                break;
-            }
-        }
-    }
 
     spdlog::info("[sdl] entering main loop");
     BootTrace(L"entering main loop");
