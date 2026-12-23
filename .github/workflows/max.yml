@@ -116,7 +116,7 @@ jobs:
           $package = (Get-ChildItem dist -Filter *.msix).FullName
           $certificate = New-SelfSignedCertificate -Type Custom -Subject 'CN=MaxPort' -KeyUsage DigitalSignature `
             -CertStoreLocation Cert:\CurrentUser\My -TextExtension '2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}'
-          Export-Certificate $certificate -FilePath max.cer | Out-Null
+          Export-Certificate -Cert $certificate -FilePath max.cer | Out-Null
           Import-Certificate max.cer -CertStoreLocation Cert:\LocalMachine\TrustedPeople | Out-Null
           Import-Certificate max.cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
           $signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' | Select-Object -Last 1).FullName
