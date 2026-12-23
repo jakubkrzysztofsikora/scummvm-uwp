@@ -925,12 +925,12 @@ extern "C" int sdl_main(int argc, char* argv[])
     // Note: COM Release() not available without /ZW — cleanup handled at process exit.
     {
         HRESULT hr = XAudio2Create(&g_xa2, 0, XAUDIO2_DEFAULT_PROCESSOR);
+        if (SUCCEEDED(hr)) hr = g_xa2->CreateMasteringVoice(&g_masterVoice);
         if (SUCCEEDED(hr)) {
-            g_xa2->CreateMasteringVoice(&g_masterVoice);
             g_xa2Voice.Init(g_xa2, g_audioRate);
             spdlog::info("[sdl] XAudio2 OK");
         } else {
-            spdlog::warn("[sdl] XAudio2Create FAILED: 0x{:08X}", (unsigned)hr);
+            spdlog::warn("[sdl] no sound, XAudio2 FAILED: 0x{:08X}", (unsigned)hr);
         }
     }
 
