@@ -125,7 +125,8 @@ static uint64_t QpcNs()
     LARGE_INTEGER freq, c;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&c);
-    return (uint64_t)(((__int64)c.QuadPart * 1000000000) / freq.QuadPart);
+    // Whole seconds apart: counter * 1e9 overflows after seconds on the console's fast counter.
+    return (uint64_t)(c.QuadPart / freq.QuadPart * 1000000000 + c.QuadPart % freq.QuadPart * 1000000000 / freq.QuadPart);
 }
 
 // ─── Data paths (resolved via Win32 — no /ZW, no WinRT) ──────────────────
