@@ -11,10 +11,10 @@ index 2f42edb3..d0a9948a 100644
  	Common::MutexInternal *createMutex(void) override;
  	void requestQuit(void);
 diff --git a/backends/platform/libretro/src/libretro-core.cpp b/backends/platform/libretro/src/libretro-core.cpp
-index 5cf037d6..43853167 100644
+index 5cf037d6..e6e3d1e6 100644
 --- a/backends/platform/libretro/src/libretro-core.cpp
 +++ b/backends/platform/libretro/src/libretro-core.cpp
-@@ -1255,7 +1255,16 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
+@@ -1255,7 +1255,17 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info *i
  	return false;
  }
  
@@ -23,7 +23,8 @@ index 5cf037d6..43853167 100644
  void retro_run(void) {
 +	/* The frontend stops calling this function while it is paused. Engines must not see that time. */
 +	retro_time_t paused_usec = run_end_usec ? cpu_features_get_time_usec() - run_end_usec : 0;
-+	if (g_system && paused_usec > 500000) {
++	run_end_usec = 0;
++	if (g_system && paused_usec > 100000) {
 +		LIBRETRO_G_SYSTEM->skipTime((uint32)(paused_usec / 1000));
 +		audio_last_time_usec += paused_usec;
 +	}
@@ -31,7 +32,7 @@ index 5cf037d6..43853167 100644
  	/* Settings change is covered by RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK
  	except in case of core options reset to defaults, for which the following call is needed*/
  	retro_update_options_display();
-@@ -1331,6 +1340,7 @@ void retro_run(void) {
+@@ -1331,6 +1341,7 @@ void retro_run(void) {
  	}
  
  	retro_midi_queue_drain();

@@ -830,6 +830,14 @@ static void PresentBlank()
     SDL_GL_SwapWindow(g_core.window);
 }
 
+static SDL_GameController* FirstPad()
+{
+    for (int i = 0; i < SDL_NumJoysticks(); i++)
+        if (SDL_IsGameController(i))
+            if (SDL_GameController* pad = SDL_GameControllerOpen(i)) return pad;
+    return nullptr;
+}
+
 // Shows a full-screen picture until one of the buttons is pressed and released. A button that was
 // already down does not count. Returns INVALID when the app has to close or the picture is missing.
 static SDL_GameControllerButton AskWithArt(const char* art, SDL_GameController*& pad,
@@ -843,6 +851,7 @@ static SDL_GameControllerButton AskWithArt(const char* art, SDL_GameController*&
     if (!ShowArt(art)) return SDL_CONTROLLER_BUTTON_INVALID;
     spdlog::info("[remake] showing {}", art);
     bool down[SDL_CONTROLLER_BUTTON_MAX] = {};
+    bool focused = true;
     for (;;) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -858,8 +867,12 @@ static SDL_GameControllerButton AskWithArt(const char* art, SDL_GameController*&
             case SDL_CONTROLLERDEVICEREMOVED:
                 if (pad && ev.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
                     SDL_GameControllerClose(pad);
-                    pad = nullptr;
+                    pad = FirstPad();
                 }
+                break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) focused = false;
+                if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) focused = true;
                 break;
             case SDL_CONTROLLERBUTTONDOWN:
             case SDL_CONTROLLERBUTTONUP:
@@ -874,10 +887,14 @@ static SDL_GameControllerButton AskWithArt(const char* art, SDL_GameController*&
                 break;
             }
             for (SDL_GameControllerButton wanted : buttons) {
-                if (button != wanted) continue;
+                if (button != wanted || !focused) continue;
                 if (released && down[wanted]) return wanted;
                 down[wanted] = !released;
             }
+        }
+        if (!focused) {
+            Sleep(16);
+            continue;
         }
         int winW = 0, winH = 0;
         SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
@@ -1029,9 +1046,7 @@ extern "C" int sdl_main(int argc, char* argv[])
         return 1;
     }
 
-    SDL_GameController* pad = nullptr;
-    for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
-        if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+    SDL_GameController* pad = FirstPad();
     if (pad) spdlog::info("[sdl] gamepad: {}", SDL_GameControllerName(pad));
 
     ReadRemakeSettings();
@@ -1206,11 +1221,9 @@ extern "C" int sdl_main(int argc, char* argv[])
                 if (pad && ev.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
                     spdlog::info("[sdl] gamepad disconnected");
                     SDL_GameControllerClose(pad);
-                    pad = nullptr;
                     for (int i = 0; i < 16; i++) g_core.joypadState[i].store(false);
                     for (int i = 0; i < 4; i++) g_core.analogState[i].store(0);
-                    for (int i = 0; i < SDL_NumJoysticks() && !pad; i++)
-                        if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
+                    pad = FirstPad();
                 }
                 break;
             case SDL_CONTROLLERBUTTONUP:
