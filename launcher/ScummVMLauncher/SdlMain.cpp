@@ -149,7 +149,7 @@ static const std::map<std::string, const char*> kGameOptions = {
     {"scummvm_mapper_l3", "---"},
     {"scummvm_mapper_r3", "---"},
     {"scummvm_mapper_select", "---"},
-    {"scummvm_mapper_start", "RETROKE_SCUMMVM_GUI"},
+    {"scummvm_mapper_start", "---"},
     {"scummvm_gamepad_cursor_speed", "2.0"},
     {"scummvm_analog_response", "quadratic"},
 };
@@ -829,6 +829,73 @@ static void PresentBlank()
     SDL_GL_SwapWindow(g_core.window);
 }
 
+// Shows a full-screen picture until one of the buttons is pressed and released. A button that was
+// already down does not count. Returns INVALID when the app has to close or the picture is missing.
+static SDL_GameControllerButton AskWithArt(const char* art, SDL_GameController*& pad,
+                                           std::initializer_list<SDL_GameControllerButton> buttons)
+{
+    static const std::pair<SDL_Scancode, SDL_GameControllerButton> keys[] = {
+        { SDL_SCANCODE_RETURN, SDL_CONTROLLER_BUTTON_A }, { SDL_SCANCODE_ESCAPE, SDL_CONTROLLER_BUTTON_B },
+        { SDL_SCANCODE_X, SDL_CONTROLLER_BUTTON_X },      { SDL_SCANCODE_Y, SDL_CONTROLLER_BUTTON_Y },
+        { SDL_SCANCODE_M, SDL_CONTROLLER_BUTTON_START },
+    };
+    if (!ShowArt(art)) return SDL_CONTROLLER_BUTTON_INVALID;
+    spdlog::info("[remake] showing {}", art);
+    bool down[SDL_CONTROLLER_BUTTON_MAX] = {};
+    for (;;) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            int button = SDL_CONTROLLER_BUTTON_INVALID;
+            bool released = false;
+            switch (ev.type) {
+            case SDL_QUIT:
+                SDL_PushEvent(&ev);
+                return SDL_CONTROLLER_BUTTON_INVALID;
+            case SDL_CONTROLLERDEVICEADDED:
+                if (!pad) pad = SDL_GameControllerOpen(ev.cdevice.which);
+                break;
+            case SDL_CONTROLLERDEVICEREMOVED:
+                if (pad && ev.cdevice.which == SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad))) {
+                    SDL_GameControllerClose(pad);
+                    pad = nullptr;
+                }
+                break;
+            case SDL_CONTROLLERBUTTONDOWN:
+            case SDL_CONTROLLERBUTTONUP:
+                button = ev.cbutton.button;
+                released = ev.type == SDL_CONTROLLERBUTTONUP;
+                break;
+            case SDL_KEYDOWN:
+            case SDL_KEYUP:
+                for (auto& key : keys)
+                    if (ev.key.repeat == 0 && ev.key.keysym.scancode == key.first) button = key.second;
+                released = ev.type == SDL_KEYUP;
+                break;
+            }
+            for (SDL_GameControllerButton wanted : buttons) {
+                if (button != wanted) continue;
+                if (released && down[wanted]) return wanted;
+                down[wanted] = !released;
+            }
+        }
+        int winW = 0, winH = 0;
+        SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
+        g_presenter.DrawArt(winW, winH);
+        SDL_GL_SwapWindow(g_core.window);
+    }
+}
+
+static void ShowHelp(SDL_GameController*& pad)
+{
+    AskWithArt("help-1080.bmp", pad, { SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_START });
+}
+
+static void ShowSideArt()
+{
+    if (g_remake.frame) ShowArt("frame-1080.bmp");
+    else g_presenter.SetArt(nullptr, 0, 0);
+}
+
 extern "C" int sdl_main(int argc, char* argv[])
 {
     spdlog::info("[sdl] sdl_main entered — " FRONTEND_VERSION);
@@ -972,32 +1039,20 @@ extern "C" int sdl_main(int argc, char* argv[])
     spdlog::info("[remake] shader: {}", !g_remake.smooth ? "off" : g_presenter.CanSmooth() ? "undither + bicubic" : "failed, plain blit");
 
     const std::string save = g_saveDir + "\\max3remake.sav";
-    if (g_remake.autosave && FileExists(save) && ShowArt("start-1080.bmp")) {
-        enum { Waiting, Continue, NewGame } choice = Waiting;
-        while (choice == Waiting) {
-            SDL_Event ev;
-            while (SDL_PollEvent(&ev)) {
-                if (ev.type == SDL_QUIT) { SDL_Quit(); return 0; }
-                if (ev.type == SDL_CONTROLLERDEVICEADDED && !pad) pad = SDL_GameControllerOpen(ev.cdevice.which);
-                if (ev.type == SDL_CONTROLLERDEVICEREMOVED && pad) { SDL_GameControllerClose(pad); pad = nullptr; }
-                if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_A) choice = Continue;
-                if (ev.type == SDL_CONTROLLERBUTTONUP && ev.cbutton.button == SDL_CONTROLLER_BUTTON_Y) choice = NewGame;
-                if (ev.type == SDL_KEYUP && ev.key.keysym.scancode == SDL_SCANCODE_RETURN) choice = Continue;
-                if (ev.type == SDL_KEYUP && ev.key.keysym.scancode == SDL_SCANCODE_Y) choice = NewGame;
-            }
-            int winW = 0, winH = 0;
-            SDL_GL_GetDrawableSize(g_core.window, &winW, &winH);
-            g_presenter.DrawArt(winW, winH);
-            SDL_GL_SwapWindow(g_core.window);
-        }
-        spdlog::info("[remake] {}", choice == Continue ? "continue" : "new game");
-        if (choice == NewGame) {
-            MoveFileExW(Wide(save).c_str(), Wide(save + ".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
-            DeleteFileW(Wide(g_saveDir + "\\max3remake.old").c_str());
-        }
+    const bool saved = g_remake.autosave && FileExists(save);
+    bool newGame = !saved;
+    while (saved && AskWithArt("start-1080.bmp", pad, { SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_Y }) == SDL_CONTROLLER_BUTTON_Y) {
+        newGame = AskWithArt("confirm-1080.bmp", pad, { SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_B }) == SDL_CONTROLLER_BUTTON_X;
+        if (newGame) break;
     }
-    if (g_remake.frame) ShowArt("frame-1080.bmp");
-    else g_presenter.SetArt(nullptr, 0, 0);
+    if (newGame) ShowHelp(pad);
+    if (SDL_HasEvent(SDL_QUIT)) { SDL_Quit(); return 0; }
+    spdlog::info("[remake] {}", newGame ? "new game" : "continue");
+    if (saved && newGame) {
+        MoveFileExW(Wide(save).c_str(), Wide(save + ".bak").c_str(), MOVEFILE_REPLACE_EXISTING);
+        DeleteFileW(Wide(g_saveDir + "\\max3remake.old").c_str());
+    }
+    ShowSideArt();
 
     // Init core
     g_core.set_environment(retro_env);
@@ -1050,7 +1105,6 @@ extern "C" int sdl_main(int argc, char* argv[])
         { SDL_CONTROLLER_BUTTON_LEFTSHOULDER,  RETRO_DEVICE_ID_JOYPAD_L },
         { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, RETRO_DEVICE_ID_JOYPAD_R },
         { SDL_CONTROLLER_BUTTON_BACK,          RETRO_DEVICE_ID_JOYPAD_SELECT },
-        { SDL_CONTROLLER_BUTTON_START,         RETRO_DEVICE_ID_JOYPAD_START },
         { SDL_CONTROLLER_BUTTON_LEFTSTICK,     RETRO_DEVICE_ID_JOYPAD_L3 },
         { SDL_CONTROLLER_BUTTON_RIGHTSTICK,    RETRO_DEVICE_ID_JOYPAD_R3 },
         { SDL_CONTROLLER_BUTTON_DPAD_UP,       RETRO_DEVICE_ID_JOYPAD_UP },
@@ -1120,6 +1174,7 @@ extern "C" int sdl_main(int argc, char* argv[])
     // Main loop
     bool quit = false;
     bool paused = false;
+    bool help = false;
     int runCount = 0;
     int evCount = 0;
     while (!quit)
@@ -1157,6 +1212,12 @@ extern "C" int sdl_main(int argc, char* argv[])
                         if (SDL_IsGameController(i)) pad = SDL_GameControllerOpen(i);
                 }
                 break;
+            case SDL_CONTROLLERBUTTONUP:
+                help = help || ev.cbutton.button == SDL_CONTROLLER_BUTTON_START;
+                break;
+            case SDL_KEYUP:
+                help = help || ev.key.keysym.scancode == SDL_SCANCODE_M;
+                break;
             case SDL_WINDOWEVENT:
                 if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST && !paused)
                     SetPaused(paused = true);
@@ -1170,6 +1231,15 @@ extern "C" int sdl_main(int argc, char* argv[])
 
         if (paused) {
             Sleep(16);
+            continue;
+        }
+
+        if (help) {
+            help = false;
+            SetPaused(true);
+            ShowHelp(pad);
+            ShowSideArt();
+            SetPaused(false);
             continue;
         }
 
